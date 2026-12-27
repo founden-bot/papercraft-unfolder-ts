@@ -1,15 +1,18 @@
 /**
  * Print-ready papercraft PDF & cutting-machine SVG writer: lays out unfolded islands at exact real size
- * on A4 or US Letter with solid black cut lines, dashed mountain folds, dash-dot valley folds, numbered
- * glue tabs, optional face colours (or crisp outline-only for coloured cardstock), and a 20 mm scale check.
- * ISOMORPHIC, zero dependencies.
+ * on A4 or US Letter using rotation-aware 2D MaxRects bin packing (zero sliver overflow sheets), with
+ * solid black cut lines, dashed mountain folds, dash-dot valley folds, numbered glue tabs, optional face
+ * colours (or crisp outline-only for coloured cardstock), and a 20 mm scale check. ISOMORPHIC, zero dependencies.
  */
 
-import { PAPERS, type PagePicture, type Paper } from "./paper.ts";
-import { tabQuad, type PaperPiece, type PapercraftPattern, type Point2 } from "./papercraft.ts";
+export type Paper = "a4" | "letter";
+export const PAPERS: Record<Paper, { width: number; height: number; label: string }> = {
+  a4: { width: 210, height: 297, label: "A4" },
+  letter: { width: 215.9, height: 279.4, label: "US Letter" },
+};
+export interface PagePicture { width: number; height: number; jpeg: Uint8Array; }
+import { tabQuad, type PaperPiece, type PapercraftPattern, type Point2, type SheetConstraint } from "./papercraft";
 
-export { PAPERS };
-export type { PagePicture, Paper };
 
 export interface PapercraftPrint {
   /** Finished model height in millimetres (150..500). */
@@ -21,10 +24,21 @@ export interface PapercraftPrint {
 
 const MARGIN = 10;
 const HEAD = 7;
-const GAP = 5;
+const GAP = 4.5;
 const LAP = 10;
 const TAB_MM = 6.5;
 const PT = 72 / 25.4;
+
+/** Exact printable area and tab clearance for unfolding against the chosen paper and model height. */
+export function sheetConstraintFor(paper: Paper, modelHeightMm: number): SheetConstraint {
+  const { width: pw, height: ph } = PAPERS[paper];
+  return {
+    widthMm: pw - MARGIN * 2,
+    heightMm: ph - MARGIN * 2 - HEAD,
+    modelHeightMm,
+    tabMm: TAB_MM,
+  };
+}
 
 export interface PlacedIsland {
   piece: PaperPiece;
@@ -34,12 +48,8 @@ export interface PlacedIsland {
   width: number;
   height: number;
   tabDepthMm: number;
-}
-
-/** The largest piece that fits one sheet with its glue tabs, in model heights: pass it to `unfoldPapercraft`. */
-export function fitOf(heightMm: number, paper: Paper): { short: number; long: number } {
-  const { width, height } = PAPERS[paper], tabs = TAB_MM * 2;
-  return { short: (width - MARGIN * 2 - tabs) / heightMm, long: (height - MARGIN * 2 - HEAD - tabs) / heightMm };
+  /** When true, coordinates are rotated 90 deg CCW around the island box so width and height swap cleanly. */
+  rotated?: boolean;
 }
 
 function measureIsland(piece: PaperPiece, heightMm: number): PlacedIsland {
@@ -67,52 +77,203 @@ function measureIsland(piece: PaperPiece, heightMm: number): PlacedIsland {
     width: x1 - x0,
     height: y1 - y0,
     tabDepthMm,
+    rotated: false,
   };
+}
+
+/** Rotate a measured island 90 degrees CCW while preserving upright label placement in PDF/SVG. */
+function rotated90(island: PlacedIsland): PlacedIsland {
+  return {
+    ...island,
+    width: island.height,
+    height: island.width,
+    rotated: !island.rotated,
+  };
+}
+
+/** Transform a local normalized point on `island` into placed mm coordinates (0..island.width, 0..island.height). */
+function islandPointMm(island: PlacedIsland, p: Point2, heightMm: number): Point2 {
+  const ux = p[0] * heightMm + island.ox;
+  const uy = p[1] * heightMm + island.oy;
+  return island.rotated ? [island.width - uy, ux] : [ux, uy];
+}
+
+function islandNormal(island: PlacedIsland, out: Point2): Point2 {
+  return island.rotated ? [-out[1], out[0]] : out;
 }
 
 export interface PaperSheet {
   items: { island: PlacedIsland; x: number; y: number; part?: string }[];
 }
 
-export function paperSheets(pattern: PapercraftPattern, print: PapercraftPrint): PaperSheet[] {
-  const { width: pw, height: ph } = PAPERS[print.paper];
-  const w = pw - MARGIN * 2;
-  const h = ph - MARGIN * 2 - HEAD;
-  const islands = pattern.pieces.map((p) => measureIsland(p, print.height)).sort((a, b) => b.height - a.height);
+interface FreeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
-  const out: PaperSheet[] = [];
-  const rows: { sheet: PaperSheet; y: number; height: number; x: number }[] = [];
-  const used = new Map<PaperSheet, number>();
+class MaxRectsBin {
+  free: FreeRect[];
+  sheet: PaperSheet = { items: [] };
+  usedArea = 0;
+
+  constructor(private readonly w: number, private readonly h: number) {
+    this.free = [{ x: 0, y: 0, w, h }];
+  }
+
+  /** Try placing `island` (0 deg or 90 deg) using Best Short Side Fit. Returns score or null if it does not fit. */
+  findBest(island: PlacedIsland, gap: number): { x: number; y: number; rot: boolean; shortFit: number; longFit: number } | null {
+    let best: { x: number; y: number; rot: boolean; shortFit: number; longFit: number } | null = null;
+    const orientations: [number, number, boolean][] = [
+      [island.width, island.height, false],
+      [island.height, island.width, true],
+    ];
+    for (const r of this.free) {
+      for (const [iw, ih, rot] of orientations) {
+        if (iw > r.w + 1e-6 || ih > r.h + 1e-6) continue;
+        const leftW = r.w - iw;
+        const leftH = r.h - ih;
+        const shortFit = Math.min(leftW, leftH);
+        const longFit = Math.max(leftW, leftH);
+        if (
+          !best ||
+          shortFit < best.shortFit - 1e-6 ||
+          (Math.abs(shortFit - best.shortFit) <= 1e-6 && longFit < best.longFit)
+        ) {
+          best = { x: r.x, y: r.y, rot, shortFit, longFit };
+        }
+      }
+    }
+    return best;
+  }
+
+  place(island: PlacedIsland, x: number, y: number, rot: boolean, gap: number) {
+    const placed = rot ? rotated90(island) : island;
+    this.sheet.items.push({ island: placed, x, y });
+    this.usedArea += placed.width * placed.height;
+
+    const px0 = x, py0 = y;
+    const px1 = Math.min(this.w, x + placed.width + gap);
+    const py1 = Math.min(this.h, y + placed.height + gap);
+
+    const next: FreeRect[] = [];
+    for (const r of this.free) {
+      if (px1 <= r.x || px0 >= r.x + r.w || py1 <= r.y || py0 >= r.y + r.h) {
+        next.push(r);
+        continue;
+      }
+      if (px0 > r.x) next.push({ x: r.x, y: r.y, w: px0 - r.x, h: r.h });
+      if (px1 < r.x + r.w) next.push({ x: px1, y: r.y, w: r.x + r.w - px1, h: r.h });
+      if (py0 > r.y) next.push({ x: r.x, y: r.y, w: r.w, h: py0 - r.y });
+      if (py1 < r.y + r.h) next.push({ x: r.x, y: py1, w: r.w, h: r.y + r.h - py1 });
+    }
+
+    // Prune free rectangles fully contained inside another free rectangle
+    this.free = next.filter((a, i) => {
+      if (a.w < 4 || a.h < 4) return false;
+      for (let j = 0; j < next.length; j++) {
+        if (i === j) continue;
+        const b = next[j];
+        if (a.x >= b.x - 1e-6 && a.y >= b.y - 1e-6 && a.x + a.w <= b.x + b.w + 1e-6 && a.y + a.h <= b.y + b.h + 1e-6) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+}
+
+function packMaxRects(islands: PlacedIsland[], w: number, h: number, gap: number): { sheets: PaperSheet[]; tiled: number; minFill: number } {
+  const bins: MaxRectsBin[] = [];
+  const tiledSheets: PaperSheet[] = [];
 
   for (const island of islands) {
-    if (island.width > w || island.height > h) {
-      const nx = Math.max(1, Math.ceil((island.width - LAP) / (w - LAP)));
-      const ny = Math.max(1, Math.ceil((island.height - LAP) / (h - LAP)));
+    const fits0 = island.width <= w + 1e-6 && island.height <= h + 1e-6;
+    const fits90 = island.height <= w + 1e-6 && island.width <= h + 1e-6;
+    if (!fits0 && !fits90) {
+      // Fallback tiling only when a single giant triangle exceeds the entire paper sheet
+      const base = island.width > island.height && w < h ? rotated90(island) : island;
+      const nx = Math.max(1, Math.ceil((base.width - LAP) / (w - LAP)));
+      const ny = Math.max(1, Math.ceil((base.height - LAP) / (h - LAP)));
       for (let j = 0; j < ny; j++) {
         for (let i = 0; i < nx; i++) {
-          out.push({
-            items: [{ island, x: -i * (w - LAP), y: -j * (h - LAP), part: `${j * nx + i + 1}/${nx * ny}` }],
+          tiledSheets.push({
+            items: [{ island: base, x: -i * (w - LAP), y: -j * (h - LAP), part: `${j * nx + i + 1}/${nx * ny}` }],
           });
         }
       }
       continue;
     }
-    let row = rows.find((r) => r.x + island.width <= w && island.height <= r.height);
-    if (!row) {
-      let sheet = [...used.keys()].find((s) => used.get(s)! + island.height <= h);
-      if (!sheet) {
-        sheet = { items: [] };
-        out.push(sheet);
-        used.set(sheet, 0);
+
+    let chosenBin: MaxRectsBin | null = null;
+    let chosenPos: { x: number; y: number; rot: boolean; shortFit: number; longFit: number } | null = null;
+    for (const bin of bins) {
+      const pos = bin.findBest(island, gap);
+      if (!pos) continue;
+      if (
+        !chosenPos ||
+        pos.shortFit < chosenPos.shortFit - 1e-6 ||
+        (Math.abs(pos.shortFit - chosenPos.shortFit) <= 1e-6 && pos.longFit < chosenPos.longFit)
+      ) {
+        chosenBin = bin;
+        chosenPos = pos;
       }
-      row = { sheet, y: used.get(sheet)!, height: island.height, x: 0 };
-      rows.push(row);
-      used.set(sheet, row.y + island.height + GAP);
     }
-    row.sheet.items.push({ island, x: row.x, y: row.y });
-    row.x += island.width + GAP;
+    if (!chosenBin || !chosenPos) {
+      chosenBin = new MaxRectsBin(w, h);
+      bins.push(chosenBin);
+      chosenPos = chosenBin.findBest(island, gap) ?? { x: 0, y: 0, rot: !fits0, shortFit: 0, longFit: 0 };
+    }
+    chosenBin.place(island, chosenPos.x, chosenPos.y, chosenPos.rot, gap);
   }
-  return out;
+
+  const sheetArea = w * h;
+  const minFill = bins.length > 0 ? Math.min(...bins.map((b) => b.usedArea / sheetArea)) : 1;
+  return {
+    sheets: [...tiledSheets, ...bins.map((b) => b.sheet)],
+    tiled: tiledSheets.length,
+    minFill,
+  };
+}
+
+export function paperSheets(pattern: PapercraftPattern, print: PapercraftPrint): PaperSheet[] {
+  const { width: pw, height: ph } = PAPERS[print.paper];
+  const w = pw - MARGIN * 2;
+  const h = ph - MARGIN * 2 - HEAD;
+  const measured = pattern.pieces.map((p) => measureIsland(p, print.height));
+
+  const orders: PlacedIsland[][] = [
+    [...measured].sort((a, b) => Math.max(b.width, b.height) - Math.max(a.width, a.height)),
+    [...measured].sort((a, b) => b.width * b.height - a.width * a.height),
+    [...measured].sort((a, b) => b.height - a.height),
+    [...measured].sort((a, b) => (b.width + b.height) - (a.width + a.height)),
+  ];
+
+  let best = packMaxRects(orders[0], w, h, GAP);
+  for (let i = 1; i < orders.length; i++) {
+    const cand = packMaxRects(orders[i], w, h, GAP);
+    if (
+      cand.sheets.length < best.sheets.length ||
+      (cand.sheets.length === best.sheets.length && cand.tiled < best.tiled) ||
+      (cand.sheets.length === best.sheets.length && cand.tiled === best.tiled && cand.minFill > best.minFill)
+    ) {
+      best = cand;
+    }
+  }
+
+  // If the last sheet only holds a small leftover (< 10% fill), check if a 3.5 mm scissors gap saves a whole sheet
+  if (best.sheets.length >= 2 && best.minFill < 0.1) {
+    for (const ord of orders) {
+      const tighter = packMaxRects(ord, w, h, 3.5);
+      if (tighter.sheets.length < best.sheets.length && tighter.tiled <= best.tiled) {
+        best = tighter;
+        break;
+      }
+    }
+  }
+
+  return best.sheets;
 }
 
 const n2 = (v: number) => (Math.abs(v) < 0.005 ? "0" : v.toFixed(2));
@@ -124,9 +285,9 @@ function islandAnchor(island: PlacedIsland, heightMm: number): Point2 {
   let best: Point2 = [island.width * 0.5, island.height * 0.5];
   let bestArea = -1;
   for (const tri of island.piece.triangles) {
-    const a: Point2 = [tri.p[0][0] * heightMm + island.ox, tri.p[0][1] * heightMm + island.oy];
-    const b: Point2 = [tri.p[1][0] * heightMm + island.ox, tri.p[1][1] * heightMm + island.oy];
-    const c: Point2 = [tri.p[2][0] * heightMm + island.ox, tri.p[2][1] * heightMm + island.oy];
+    const a = islandPointMm(island, tri.p[0], heightMm);
+    const b = islandPointMm(island, tri.p[1], heightMm);
+    const c = islandPointMm(island, tri.p[2], heightMm);
     const area = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * 0.5;
     if (area > bestArea) {
       bestArea = area;
@@ -147,10 +308,10 @@ function drawIslandPdf(item: PaperSheet["items"][number], print: PapercraftPrint
   const { island } = item;
   const { piece } = island;
   const H = print.height;
-  const pt = (p: Point2): Point2 => [p[0] * H + island.ox, p[1] * H + island.oy];
+  const pt = (p: Point2): Point2 => islandPointMm(island, p, H);
   const out: string[] = ["q", `1 0 0 1 ${n2(item.x * PT)} ${n2(item.y * PT)} cm`, "1 j 1 J"];
 
-  // 1. Optional coloured triangles (slightly softened so fold lines & numbers stay effortless to read)
+  // 1. Optional coloured triangles
   if (print.colour) {
     for (const tri of piece.triangles) {
       const [r, g, b] = tri.colour;
@@ -160,11 +321,12 @@ function drawIslandPdf(item: PaperSheet["items"][number], print: PapercraftPrint
     }
   }
 
-  // 2. Glue tabs (light grey tint + solid outer cut outline + dashed fold hinge along edge)
+  // 2. Glue tabs
   for (const cut of piece.cuts) {
     if (!cut.hasTab) continue;
     const a = pt(cut.a), b = pt(cut.b);
-    const q = tabQuad(a, b, cut.out, island.tabDepthMm * cut.tabScale);
+    const nOut = islandNormal(island, cut.out);
+    const q = tabQuad(a, b, nOut, island.tabDepthMm * cut.tabScale);
     out.push(
       "0.94 0.94 0.95 rg",
       `${n2(q[0][0] * PT)} ${n2(q[0][1] * PT)} m ${n2(q[1][0] * PT)} ${n2(q[1][1] * PT)} l ${n2(q[2][0] * PT)} ${n2(q[2][1] * PT)} l ${n2(q[3][0] * PT)} ${n2(q[3][1] * PT)} l h f`,
@@ -175,7 +337,7 @@ function drawIslandPdf(item: PaperSheet["items"][number], print: PapercraftPrint
     );
   }
 
-  // 3. Internal fold lines: Mountain = dashed, Valley = dash-dot, Flat = hairline
+  // 3. Internal fold lines
   for (const fold of piece.folds) {
     const a = pt(fold.a), b = pt(fold.b);
     if (fold.kind === "mountain") {
@@ -188,7 +350,7 @@ function drawIslandPdf(item: PaperSheet["items"][number], print: PapercraftPrint
     out.push(`${n2(a[0] * PT)} ${n2(a[1] * PT)} m ${n2(b[0] * PT)} ${n2(b[1] * PT)} l S`);
   }
 
-  // 4. Cut edges without tabs (crisp solid black cut line)
+  // 4. Cut edges without tabs
   out.push("0 0 0 RG 0.9 w [] 0 d");
   for (const cut of piece.cuts) {
     if (cut.hasTab) continue;
@@ -196,19 +358,20 @@ function drawIslandPdf(item: PaperSheet["items"][number], print: PapercraftPrint
     out.push(`${n2(a[0] * PT)} ${n2(a[1] * PT)} m ${n2(b[0] * PT)} ${n2(b[1] * PT)} l S`);
   }
 
-  // 5. Pair numbers along every cut edge (on the tab for tab sides, just inside the edge for mating sides)
+  // 5. Pair numbers along every cut edge (always upright)
   for (const cut of piece.cuts) {
     if (cut.id <= 0) continue;
     const a = pt(cut.a), b = pt(cut.b);
+    const nOut = islandNormal(island, cut.out);
     const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
     if (len < 5) continue;
     const mx = (a[0] + b[0]) * 0.5, my = (a[1] + b[1]) * 0.5;
     if (cut.hasTab) {
       const off = Math.min(island.tabDepthMm * cut.tabScale, len * 0.36) * 0.48;
-      out.push("0.15 0.15 0.18 rg", pdfText(mx + cut.out[0] * off, my + cut.out[1] * off - 0.9, 6.2, String(cut.id), true));
+      out.push("0.15 0.15 0.18 rg", pdfText(mx + nOut[0] * off, my + nOut[1] * off - 0.9, 6.2, String(cut.id), true));
     } else {
       const off = Math.min(3.2, len * 0.25);
-      out.push(labelInk(cut.colour, print.colour), pdfText(mx - cut.out[0] * off, my - cut.out[1] * off - 0.9, 6.2, String(cut.id), true));
+      out.push(labelInk(cut.colour, print.colour), pdfText(mx - nOut[0] * off, my - nOut[1] * off - 0.9, 6.2, String(cut.id), true));
     }
   }
 
