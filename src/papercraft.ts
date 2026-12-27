@@ -1,19 +1,31 @@
 /**
- * A low-poly papercraft template from any 3D model: simplifies to crisp flat facets, unfolds connected
- * islands rigidly in 2D with 0% edge distortion and zero overlapping triangles, classifies every fold
- * as mountain or valley from its true 3D dihedral angle, places non-overlapping numbered glue tabs,
- * and computes a piece-by-piece assembly order. ISOMORPHIC: runs in a Web Worker or Node.
+ * A low-poly papercraft template from any 3D model: simplifies to crisp flat facets (preserving colour
+ * boundaries and stripping zero-thickness fins & unfoldable slivers), unfolds connected islands rigidly
+ * in 2D with 0% edge distortion and zero overlapping triangles sized to the target paper & height,
+ * classifies every fold as mountain or valley from its true 3D dihedral angle, places non-overlapping
+ * numbered glue tabs, and computes a piece-by-piece assembly order. ISOMORPHIC: runs in a Web Worker or Node.
  */
 
 export const PAPERCRAFT_LEVELS = {
-  easy: { target: 76, maxPerIsland: 22 },
-  classic: { target: 136, maxPerIsland: 26 },
-  detailed: { target: 216, maxPerIsland: 30 },
+  easy: { target: 112, maxPerIsland: 34 },
+  classic: { target: 152, maxPerIsland: 26 },
+  detailed: { target: 224, maxPerIsland: 24 },
 } as const;
 export type PapercraftLevel = keyof typeof PAPERCRAFT_LEVELS;
 
 export type FoldKind = "mountain" | "valley" | "flat";
 export type Point2 = [number, number];
+
+export interface SheetConstraint {
+  /** Printable sheet width in millimetres (excluding page margins). */
+  widthMm: number;
+  /** Printable sheet height in millimetres (excluding page margins and header). */
+  heightMm: number;
+  /** Finished model height in millimetres (e.g. 150..400). */
+  modelHeightMm: number;
+  /** Maximum glue tab depth in millimetres (default 6.5). */
+  tabMm?: number;
+}
 
 export interface PaperTri {
   /** Index in the simplified 3D mesh. */
@@ -89,9 +101,16 @@ export type ColourAt = (x: number, y: number, z: number, nx: number, ny: number,
 export class PapercraftError extends Error {}
 
 const FLAT_ANGLE = (8 * Math.PI) / 180;
-/** Keep islands compact enough to fit cleanly on A4/Letter without awkward multi-page splits up to ~30 cm tall. */
-const MAX_ISLAND_SHORT = 0.62;
-const MAX_ISLAND_LONG = 0.88;
+/** Default printable constraint fits BOTH A4 (190x270) and US Letter (195.9x252.4) at 250 mm tall. */
+const DEFAULT_SHEET: Required<SheetConstraint> = {
+  widthMm: 190,
+  heightMm: 252.4,
+  modelHeightMm: 250,
+  tabMm: 6.5,
+};
+const MIN_FOLD_ANGLE_RAD = (11 * Math.PI) / 180;
+const MIN_FOLD_ALTITUDE = 0.011; // ~2.75 mm at 25 cm tall
+const MAX_ASPECT_RATIO = 9.5;
 
 export function letterOf(index: number): string {
   let n = index;
@@ -103,44 +122,373 @@ export function letterOf(index: number): string {
   return out;
 }
 
+/* -------------------------------- 3D Simplification & Sliver Hygiene -------------------------------- */
+
+interface TriMetrics {
+  area: number;
+  minAngle: number;
+  maxAngle: number;
+  minAlt: number;
+  aspect: number;
+  shortestEdge: number; // 0, 1, or 2
+  longestEdge: number;  // 0, 1, or 2
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+function measureTri3(pts: Float32Array, a: number, b: number, c: number): TriMetrics {
+  const ax = pts[a * 3], ay = pts[a * 3 + 1], az = pts[a * 3 + 2];
+  const bx = pts[b * 3], by = pts[b * 3 + 1], bz = pts[b * 3 + 2];
+  const cx = pts[c * 3], cy = pts[c * 3 + 1], cz = pts[c * 3 + 2];
+  const e0x = bx - ax, e0y = by - ay, e0z = bz - az; // edge 0: a->b
+  const e1x = cx - bx, e1y = cy - by, e1z = cz - bz; // edge 1: b->c
+  const e2x = ax - cx, e2y = ay - cy, e2z = az - cz; // edge 2: c->a
+  const l0 = Math.hypot(e0x, e0y, e0z);
+  const l1 = Math.hypot(e1x, e1y, e1z);
+  const l2 = Math.hypot(e2x, e2y, e2z);
+
+  const nx = e0y * -e2z - e0z * -e2y;
+  const ny = e0z * -e2x - e0x * -e2z;
+  const nz = e0x * -e2y - e0y * -e2x;
+  const nl = Math.hypot(nx, ny, nz);
+  const area = nl * 0.5;
+  const unx = nl > 1e-12 ? nx / nl : 0;
+  const uny = nl > 1e-12 ? ny / nl : 0;
+  const unz = nl > 1e-12 ? nz / nl : 0;
+
+  const shortestEdge = l0 <= l1 && l0 <= l2 ? 0 : l1 <= l2 ? 1 : 2;
+  const longestEdge = l0 >= l1 && l0 >= l2 ? 0 : l1 >= l2 ? 1 : 2;
+  const longest = Math.max(l0, l1, l2);
+  const minAlt = longest > 1e-12 ? (2 * area) / longest : 0;
+  const aspect = minAlt > 1e-12 ? longest / minAlt : Infinity;
+
+  const angle = (u: number, v: number, opp: number) => {
+    const denom = 2 * u * v;
+    if (denom <= 1e-12) return 0;
+    return Math.acos(Math.max(-1, Math.min(1, (u * u + v * v - opp * opp) / denom)));
+  };
+  const angA = angle(l0, l2, l1);
+  const angB = angle(l0, l1, l2);
+  const angC = Math.max(0, Math.PI - angA - angB);
+  const minAngle = Math.min(angA, angB, angC);
+  const maxAngle = Math.max(angA, angB, angC);
+  return { area, minAngle, maxAngle, minAlt, aspect, shortestEdge, longestEdge, nx: unx, ny: uny, nz: unz };
+}
+
+function isBadSliver(m: TriMetrics): boolean {
+  return m.area < 1e-8 || m.minAngle < MIN_FOLD_ANGLE_RAD || m.minAlt < MIN_FOLD_ALTITUDE || m.aspect > MAX_ASPECT_RATIO;
+}
+
+/**
+ * Remove zero-thickness collapsed fins (opposite-wound duplicate vertex triples, folded 180-degree
+ * 2-triangle pockets, and hanging 1-triangle ears), flip obtuse cap diagonals, and collapse needle
+ * short edges while preserving closed manifold topology.
+ */
+function cleanPapercraftMesh(rawPoints: Float32Array, rawTriangles: Uint32Array): { points: Float32Array; triangles: Uint32Array } {
+  const norm = normalizeMesh(rawPoints, rawTriangles);
+  const pts = norm.points.slice();
+  let tris: [number, number, number][] = [];
+  for (let i = 0; i < norm.triangles.length; i += 3) {
+    tris.push([norm.triangles[i], norm.triangles[i + 1], norm.triangles[i + 2]]);
+  }
+
+  const uKey = (u: number, v: number) => (u < v ? `${u}_${v}` : `${v}_${u}`);
+  const triKey = (a: number, b: number, c: number) => {
+    const arr = [a, b, c].sort((x, y) => x - y);
+    return `${arr[0]}_${arr[1]}_${arr[2]}`;
+  };
+
+  /** Strip exact duplicate vertex-set fins, 2-face folded pockets, and hanging 1-tri ears. */
+  const stripZeroThicknessFins = () => {
+    for (let iter = 0; iter < 6; iter++) {
+      let changed = false;
+
+      // 1. Exact duplicate vertex triples (e.g. collapsed horn (a,b,c) + (b,a,c)): remove ALL copies of opposite pairs
+      const counts = new Map<string, number>();
+      for (const [a, b, c] of tris) {
+        if (a === b || b === c || c === a) { changed = true; continue; }
+        const k = triKey(a, b, c);
+        counts.set(k, (counts.get(k) ?? 0) + 1);
+      }
+      if ([...counts.values()].some((n) => n > 1)) {
+        const next: [number, number, number][] = [];
+        for (const t of tris) {
+          if (t[0] === t[1] || t[1] === t[2] || t[2] === t[0]) continue;
+          const cnt = counts.get(triKey(t[0], t[1], t[2])) ?? 0;
+          if (cnt > 1) { changed = true; continue; }
+          next.push(t);
+        }
+        if (next.length >= 12) tris = next;
+      }
+
+      // 2. Build edge adjacency to catch folded-flat 2-face pockets and hanging 1-tri ears
+      const edgeFaces = new Map<string, number[]>();
+      for (let f = 0; f < tris.length; f++) {
+        const t = tris[f];
+        for (let e = 0; e < 3; e++) {
+          const k = uKey(t[e], t[(e + 1) % 3]);
+          let list = edgeFaces.get(k);
+          if (!list) { list = []; edgeFaces.set(k, list); }
+          list.push(f);
+        }
+      }
+
+      let manifoldCount = 0;
+      for (const list of edgeFaces.values()) if (list.length === 2) manifoldCount++;
+      const mostlyClosed = edgeFaces.size > 0 && manifoldCount / edgeFaces.size > 0.72;
+
+      const drop = new Uint8Array(tris.length);
+      if (mostlyClosed) {
+        // Hanging 1-triangle ear: at least 2 of its 3 edges are open boundaries (length === 1)
+        for (let f = 0; f < tris.length; f++) {
+          const t = tris[f];
+          let open = 0;
+          for (let e = 0; e < 3; e++) {
+            if ((edgeFaces.get(uKey(t[e], t[(e + 1) % 3]))?.length ?? 0) === 1) open++;
+          }
+          if (open >= 2) { drop[f] = 1; changed = true; }
+        }
+      }
+
+      // Folded 2-triangle zero-thickness knife spike: a vertex of degree 2 belonging only to 2 opposite-facing triangles
+      const vFaces = new Map<number, number[]>();
+      for (let f = 0; f < tris.length; f++) {
+        if (drop[f]) continue;
+        for (const v of tris[f]) {
+          let list = vFaces.get(v);
+          if (!list) { list = []; vFaces.set(v, list); }
+          list.push(f);
+        }
+      }
+      for (const list of vFaces.values()) {
+        if (list.length === 2) {
+          const [f1, f2] = list;
+          const m1 = measureTri3(pts, tris[f1][0], tris[f1][1], tris[f1][2]);
+          const m2 = measureTri3(pts, tris[f2][0], tris[f2][1], tris[f2][2]);
+          const dot = m1.nx * m2.nx + m1.ny * m2.ny + m1.nz * m2.nz;
+          if (dot < -0.92) {
+            drop[f1] = 1;
+            drop[f2] = 1;
+            changed = true;
+          }
+        }
+      }
+
+      if (!changed) break;
+      const kept = tris.filter((_, i) => !drop[i]);
+      if (kept.length >= 12) tris = kept;
+      else break;
+    }
+  };
+
+  /** Flip the longest edge of obtuse cap slivers when it strictly increases minimum triangle angle. */
+  const flipObtuseCaps = () => {
+    for (let pass = 0; pass < 3; pass++) {
+      let flipped = false;
+      const halfEdge = new Map<string, { f: number; e: number }>();
+      const edgeCount = new Map<string, number>();
+      for (let f = 0; f < tris.length; f++) {
+        const t = tris[f];
+        for (let e = 0; e < 3; e++) {
+          const u = t[e], v = t[(e + 1) % 3];
+          halfEdge.set(`${u}_${v}`, { f, e });
+          const uk = uKey(u, v);
+          edgeCount.set(uk, (edgeCount.get(uk) ?? 0) + 1);
+        }
+      }
+
+      const touched = new Uint8Array(tris.length);
+      for (let f = 0; f < tris.length; f++) {
+        if (touched[f]) continue;
+        const t1 = tris[f];
+        const m1 = measureTri3(pts, t1[0], t1[1], t1[2]);
+        if (!isBadSliver(m1) && m1.maxAngle < (148 * Math.PI) / 180) continue;
+
+        const e1 = m1.longestEdge;
+        const a = t1[e1], b = t1[(e1 + 1) % 3], c = t1[(e1 + 2) % 3];
+        if ((edgeCount.get(uKey(a, b)) ?? 0) !== 2) continue;
+        const twin = halfEdge.get(`${b}_${a}`);
+        if (!twin || twin.f === f || touched[twin.f]) continue;
+        const t2 = tris[twin.f];
+        const d = t2[(twin.e + 2) % 3];
+        if (d === c || d === a || d === b) continue;
+        // Refuse flip if edge (c, d) already exists (would create non-manifold edge / duplicate face)
+        if ((edgeCount.get(uKey(c, d)) ?? 0) > 0) continue;
+
+        const m2 = measureTri3(pts, t2[0], t2[1], t2[2]);
+        // Only flip across relatively smooth folds so we never destroy sharp intentional ridges
+        if (m1.nx * m2.nx + m1.ny * m2.ny + m1.nz * m2.nz < 0.2) continue;
+
+        const n1 = measureTri3(pts, c, a, d);
+        const n2 = measureTri3(pts, c, d, b);
+        if (n1.area < 1e-8 || n2.area < 1e-8) continue;
+        const avgNx = m1.nx + m2.nx, avgNy = m1.ny + m2.ny, avgNz = m1.nz + m2.nz;
+        const avgLen = Math.hypot(avgNx, avgNy, avgNz) || 1;
+        const ax = avgNx / avgLen, ay = avgNy / avgLen, az = avgNz / avgLen;
+        if (n1.nx * ax + n1.ny * ay + n1.nz * az < 0.25) continue;
+        if (n2.nx * ax + n2.ny * ay + n2.nz * az < 0.25) continue;
+
+        const beforeMin = Math.min(m1.minAngle, m2.minAngle);
+        const afterMin = Math.min(n1.minAngle, n2.minAngle);
+        if (afterMin > beforeMin + (2 * Math.PI) / 180) {
+          tris[f] = [c, a, d];
+          tris[twin.f] = [c, d, b];
+          touched[f] = 1;
+          touched[twin.f] = 1;
+          flipped = true;
+        }
+      }
+      if (!flipped) break;
+    }
+  };
+
+  /** Collapse the shortest edge of any remaining sharp needle triangle safely without inverting normals. */
+  const collapseNeedles = () => {
+    for (let step = 0; step < 32 && tris.length > 24; step++) {
+      let worstIdx = -1;
+      let worstScore = Infinity;
+      let worstEdge: [number, number] | null = null;
+
+      for (let f = 0; f < tris.length; f++) {
+        const t = tris[f];
+        const m = measureTri3(pts, t[0], t[1], t[2]);
+        if (!isBadSliver(m)) continue;
+        const score = Math.min(m.minAngle / MIN_FOLD_ANGLE_RAD, m.minAlt / MIN_FOLD_ALTITUDE);
+        if (score < worstScore) {
+          worstScore = score;
+          worstIdx = f;
+          const e = m.shortestEdge;
+          worstEdge = [t[e], t[(e + 1) % 3]];
+        }
+      }
+      if (worstIdx < 0 || !worstEdge) break;
+
+      const [u, v] = worstEdge;
+      // Candidate target positions: v, u, or midpoint (pick whichever preserves incident normals best)
+      const candidates: [number, number, number][] = [
+        [(pts[u * 3] + pts[v * 3]) * 0.5, (pts[u * 3 + 1] + pts[v * 3 + 1]) * 0.5, (pts[u * 3 + 2] + pts[v * 3 + 2]) * 0.5],
+        [pts[v * 3], pts[v * 3 + 1], pts[v * 3 + 2]],
+        [pts[u * 3], pts[u * 3 + 1], pts[u * 3 + 2]],
+      ];
+
+      // Gather incident triangles that will survive the collapse (contain u or v, not both)
+      const incident: { f: number; oldM: TriMetrics; tri: [number, number, number] }[] = [];
+      for (let f = 0; f < tris.length; f++) {
+        const t = tris[f];
+        const hasU = t[0] === u || t[1] === u || t[2] === u;
+        const hasV = t[0] === v || t[1] === v || t[2] === v;
+        if (hasU !== hasV) {
+          incident.push({ f, oldM: measureTri3(pts, t[0], t[1], t[2]), tri: t });
+        }
+      }
+
+      const oldVx = pts[v * 3], oldVy = pts[v * 3 + 1], oldVz = pts[v * 3 + 2];
+      let bestPos: [number, number, number] | null = null;
+      let bestMinAng = -1;
+
+      for (const pos of candidates) {
+        pts[v * 3] = pos[0]; pts[v * 3 + 1] = pos[1]; pts[v * 3 + 2] = pos[2];
+        let ok = true;
+        let minAng = Math.PI;
+        for (const inc of incident) {
+          const a = inc.tri[0] === u ? v : inc.tri[0];
+          const b = inc.tri[1] === u ? v : inc.tri[1];
+          const c = inc.tri[2] === u ? v : inc.tri[2];
+          const nm = measureTri3(pts, a, b, c);
+          if (nm.area < 1e-8) { ok = false; break; }
+          const dot = nm.nx * inc.oldM.nx + nm.ny * inc.oldM.ny + nm.nz * inc.oldM.nz;
+          if (dot < 0.2) { ok = false; break; }
+          if (nm.minAngle < minAng) minAng = nm.minAngle;
+        }
+        if (ok && minAng > bestMinAng) {
+          bestMinAng = minAng;
+          bestPos = pos;
+        }
+      }
+
+      if (!bestPos) {
+        pts[v * 3] = oldVx; pts[v * 3 + 1] = oldVy; pts[v * 3 + 2] = oldVz;
+        break;
+      }
+
+      pts[v * 3] = bestPos[0]; pts[v * 3 + 1] = bestPos[1]; pts[v * 3 + 2] = bestPos[2];
+      const next: [number, number, number][] = [];
+      for (const t of tris) {
+        const a = t[0] === u ? v : t[0];
+        const b = t[1] === u ? v : t[1];
+        const c = t[2] === u ? v : t[2];
+        if (a === b || b === c || c === a) continue;
+        next.push([a, b, c]);
+      }
+      tris = next;
+      stripZeroThicknessFins();
+    }
+  };
+
+  for (let round = 0; round < 3; round++) {
+    stripZeroThicknessFins();
+    flipObtuseCaps();
+    collapseNeedles();
+    stripZeroThicknessFins();
+  }
+
+  const outTris = new Uint32Array(tris.length * 3);
+  for (let i = 0; i < tris.length; i++) {
+    outTris[i * 3] = tris[i][0];
+    outTris[i * 3 + 1] = tris[i][1];
+    outTris[i * 3 + 2] = tris[i][2];
+  }
+  return normalizeMesh(pts, outTris);
+}
+
 /** Simplify any closed or open mesh cleanly to a crisp low-poly triangle count using meshoptimizer. */
 export async function simplifyForPapercraft(
   points: Float32Array,
   triangles: Uint32Array,
   target: number,
+  vertexColours?: Float32Array,
 ): Promise<{ points: Float32Array; triangles: Uint32Array }> {
   const faceCount = Math.floor(triangles.length / 3);
   if (faceCount < 4) throw new PapercraftError("This model does not have enough faces for papercraft.");
-  if (faceCount <= target) return normalizeMesh(points, triangles);
+  if (faceCount <= target) return cleanPapercraftMesh(points, triangles);
 
   const { MeshoptSimplifier: simplifier } = await import("meshoptimizer/simplifier");
   await simplifier.ready;
 
-  const attempt = (to: number, prune: number | null) => {
+  const hasCol = Boolean(vertexColours && vertexColours.length === points.length);
+  const attrStride = hasCol ? 3 : 1;
+  const attrWeights = hasCol ? [0.06, 0.06, 0.06] : [0];
+
+  const attempt = (to: number, prune: number | null, regularize: boolean) => {
     const p = points.slice();
     const t = triangles.slice();
+    const attrs = hasCol ? vertexColours!.slice() : new Float32Array(p.length / 3);
+    const flags: ("Prune" | "RegularizeLight")[] = [];
+    if (prune) flags.push("Prune");
+    if (regularize) flags.push("RegularizeLight");
     const [left] = simplifier.simplifyWithUpdate(
       t,
       p,
       3,
-      new Float32Array(p.length / 3),
-      1,
-      [0],
+      attrs,
+      attrStride,
+      attrWeights,
       null,
       to * 3,
       prune ?? 1,
-      prune ? ["Prune", "RegularizeLight"] : ["RegularizeLight"],
+      flags,
     );
     return { points: p, triangles: t.slice(0, left) };
   };
 
-  let made = attempt(target, null);
-  for (const prune of [0.008, 0.02, 0.04, 0.08, 0.15]) {
-    if (made.triangles.length / 3 <= target * 1.08) break;
-    const fewer = attempt(target, prune);
+  let made = attempt(target, null, true);
+  for (const prune of [0.008, 0.02, 0.04, 0.08]) {
+    if (made.triangles.length / 3 <= target * 1.12) break;
+    const fewer = attempt(target, prune, true);
     if (fewer.triangles.length >= 12) made = fewer;
   }
-  if (made.triangles.length / 3 > target * 1.15) {
+  if (made.triangles.length / 3 > target * 1.45) {
     const [sloppy] = simplifier.simplifySloppy(triangles, points, 3, null, target * 3, 1);
     if (sloppy.length >= 12) made = { points: points.slice(), triangles: new Uint32Array(sloppy) };
   }
@@ -150,102 +498,7 @@ export async function simplifyForPapercraft(
   for (let v = 0; v < remap.length; v++) {
     if (remap[v] !== 0xffffffff) kept.set(made.points.subarray(v * 3, v * 3 + 3), remap[v] * 3);
   }
-  const low = normalizeMesh(kept, made.triangles), clean = foldable(low.points, low.triangles);
-  return normalizeMesh(clean.points, clean.triangles);
-}
-
-/**
- * Takes out what paper cannot be: a fin (two faces lying on each other, all that is left of an ear once it has no thickness), and a
- * sliver narrower than `least` model heights, whose shortest edge is closed. An edge is closed only where the surface stays whole
- * and no neighbouring face turns over.
- */
-export function foldable(points: Float32Array, triangles: Uint32Array, least = 0.016): { points: Float32Array; triangles: Uint32Array } {
-  const P = points.slice();
-  let faces: [number, number, number][] = [];
-  for (let i = 0; i < triangles.length; i += 3) faces.push([triangles[i], triangles[i + 1], triangles[i + 2]]);
-  const at = (v: number): [number, number, number] => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]];
-  const apart = (u: number, v: number) => Math.hypot(P[u * 3] - P[v * 3], P[u * 3 + 1] - P[v * 3 + 1], P[u * 3 + 2] - P[v * 3 + 2]);
-  const normal = (f: [number, number, number]): [number, number, number] => {
-    const [a, b, c] = f.map(at), u = b.map((x, k) => x - a[k]), w = c.map((x, k) => x - a[k]);
-    return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
-  };
-  const narrow = (f: [number, number, number]) => Math.hypot(...normal(f)) / Math.max(apart(f[0], f[1]), apart(f[1], f[2]), apart(f[2], f[0]), 1e-12);
-  const dropFins = () => {
-    for (;;) {
-      const twice = new Map<string, number[]>();
-      faces.forEach((f, i) => { const key = [...f].sort((a, b) => a - b).join(); twice.set(key, [...(twice.get(key) ?? []), i]); });
-      const out = new Set([...twice.values()].filter((l) => l.length > 1).flatMap((l) => l.slice(0, l.length - (l.length % 2))));
-      if (!out.size) return;
-      faces = faces.filter((_, i) => !out.has(i));
-    }
-  };
-  const close = (keep: number, drop: number): boolean => {
-    const near = (v: number) => new Set(faces.filter((f) => f.includes(v)).flat().filter((n) => n !== v));
-    const a = near(keep), b = near(drop);
-    if ([...a].filter((n) => b.has(n)).length !== 2) return false;
-    const moved = faces.filter((f) => f.includes(drop) && !f.includes(keep));
-    for (const f of moved) {
-      const was = normal(f), now = normal(f.map((v) => (v === drop ? keep : v)) as [number, number, number]);
-      const cos = (was[0] * now[0] + was[1] * now[1] + was[2] * now[2]) / (Math.hypot(...was) * Math.hypot(...now) || 1);
-      if (cos < 0.3) return false;
-    }
-    faces = faces.filter((f) => !(f.includes(drop) && f.includes(keep))).map((f) => f.map((v) => (v === drop ? keep : v)) as [number, number, number]);
-    return true;
-  };
-
-  dropFins();
-  const left = new Set<string>();
-  for (let guard = 0; guard < 200 && faces.length > 12; guard++) {
-    const worst = faces.filter((f) => !left.has(f.join()) && narrow(f) < least).sort((f, g) => narrow(f) - narrow(g))[0];
-    if (!worst) break;
-    const edges = [[0, 1], [1, 2], [2, 0]].map(([i, k]) => [worst[i], worst[k]]).sort((x, y) => apart(x[0], x[1]) - apart(y[0], y[1]));
-    if (!edges.slice(0, 2).some(([u, v]) => close(u, v) || close(v, u))) left.add(worst.join());
-    else dropFins();
-  }
-  return apartWhereTouching(P, faces);
-}
-
-/**
- * Two legs that touch along a line share an edge four faces use, and an unfolder cannot number such an edge. The faces are paired
- * the way each leg closes on itself, and every leg gets corners of its own at the same place.
- */
-function apartWhereTouching(P: Float32Array, faces: [number, number, number][]): { points: Float32Array; triangles: Uint32Array } {
-  const at = (v: number) => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]];
-  const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-  const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const less = (a: number[], b: number[]) => a.map((x, k) => x - b[k]);
-  const normals = faces.map(([a, b, c]) => { const n = cross(less(at(b), at(a)), less(at(c), at(a))), l = Math.hypot(...n) || 1; return n.map((x) => x / l); });
-  const lists = new Map<string, { face: number; from: number; to: number }[]>();
-  faces.forEach((f, face) => [0, 1, 2].forEach((e) => {
-    const from = f[e], to = f[(e + 1) % 3], key = from < to ? `${from}_${to}` : `${to}_${from}`;
-    lists.set(key, [...(lists.get(key) ?? []), { face, from, to }]);
-  }));
-  // Corners that belong together: a corner is a face times three plus its place in the face.
-  const root = Array.from({ length: faces.length * 3 }, (_, i) => i);
-  const top = (i: number): number => (root[i] === i ? i : (root[i] = top(root[i])));
-  const corner = (face: number, v: number) => face * 3 + faces[face].indexOf(v);
-  for (const list of lists.values()) {
-    const ways = list.filter((h) => h.from < h.to), back = list.filter((h) => h.from > h.to);
-    while (ways.length && back.length) {
-      // The sharpest solid angle first: that is one leg's own two sides, never one side of each leg.
-      let best = { i: 0, k: 0, turn: -Infinity };
-      ways.forEach((h, i) => back.forEach((g, k) => {
-        const along = less(at(h.to), at(h.from)), l = Math.hypot(...along) || 1;
-        const turn = Math.atan2(dot(cross(normals[h.face], normals[g.face]), along) / l, dot(normals[h.face], normals[g.face]));
-        if (turn > best.turn) best = { i, k, turn };
-      }));
-      const [h] = ways.splice(best.i, 1), [g] = back.splice(best.k, 1);
-      for (const v of [h.from, h.to]) root[top(corner(h.face, v))] = top(corner(g.face, v));
-    }
-  }
-  const ids = new Map<number, number>(), points: number[] = [], triangles = new Uint32Array(faces.length * 3);
-  faces.forEach((f, face) => f.forEach((v, k) => {
-    const group = top(face * 3 + k);
-    let id = ids.get(group);
-    if (id === undefined) { id = points.length / 3; ids.set(group, id); points.push(...at(v)); }
-    triangles[face * 3 + k] = id;
-  }));
-  return { points: new Float32Array(points), triangles };
+  return cleanPapercraftMesh(kept, made.triangles);
 }
 
 /** Remove degenerate triangles and normalize so yMin = 0, height = 1, centred in X and Z. */
@@ -263,7 +516,6 @@ function normalizeMesh(rawPoints: Float32Array, rawTriangles: Uint32Array): { po
   }
   if (clean.length < 12) throw new PapercraftError("This model has too few valid faces to unfold.");
 
-  // Compact used vertices
   const map = new Map<number, number>();
   const verts: number[] = [];
   const tris = new Uint32Array(clean.length);
@@ -318,7 +570,6 @@ function segmentsProperIntersect(a: Point2, b: Point2, c: Point2, d: Point2): bo
   return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
 }
 
-/** Shrink a 2D triangle slightly toward its centroid so shared edges/vertices touch cleanly without false overlap. */
 function insetTri(t: [Point2, Point2, Point2], frac = 0.002): [Point2, Point2, Point2] {
   const cx = (t[0][0] + t[1][0] + t[2][0]) / 3;
   const cy = (t[0][1] + t[1][1] + t[2][1]) / 3;
@@ -349,7 +600,6 @@ function triOverlap(a: [Point2, Point2, Point2], b: [Point2, Point2, Point2]): b
   return false;
 }
 
-/** Check if a convex quad (glue tab) overlaps any triangle of the island. */
 function tabHitsIsland(quad: [Point2, Point2, Point2, Point2], tris: [Point2, Point2, Point2][]): boolean {
   const t1: [Point2, Point2, Point2] = [quad[0], quad[1], quad[2]];
   const t2: [Point2, Point2, Point2] = [quad[0], quad[2], quad[3]];
@@ -373,7 +623,31 @@ export function tabQuad(a: Point2, b: Point2, out: Point2, depth: number): [Poin
   ];
 }
 
-/* -------------------------------- Exact Rigid Unfolding -------------------------------- */
+/** Pick the dominant un-mixed colour of a facet from 7 interior samples (medoid + tight inlier mean). */
+function dominantFacetColour(samples: [number, number, number][]): [number, number, number] {
+  const distSq = (a: [number, number, number], b: [number, number, number]) => {
+    const dr = a[0] - b[0], dg = a[1] - b[1], db = a[2] - b[2];
+    return 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+  };
+  let bestIdx = 0;
+  let bestSum = Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    let sum = 0;
+    for (let j = 0; j < samples.length; j++) sum += distSq(samples[i], samples[j]);
+    if (sum < bestSum) { bestSum = sum; bestIdx = i; }
+  }
+  const medoid = samples[bestIdx];
+  const thresh = 55 * 55 * 9;
+  let r = 0, g = 0, b = 0, n = 0;
+  for (const s of samples) {
+    if (distSq(s, medoid) <= thresh) {
+      r += s[0]; g += s[1]; b += s[2]; n++;
+    }
+  }
+  return n > 0 ? [Math.round(r / n), Math.round(g / n), Math.round(b / n)] : medoid;
+}
+
+/* -------------------------------- Exact Paper-Aware Rigid Unfolding -------------------------------- */
 
 interface Twin {
   face: number;
@@ -388,19 +662,161 @@ interface PlacedTri {
   p: [Point2, Point2, Point2];
 }
 
-/** Unfold a simplified 3D mesh into non-overlapping, numbered 2D papercraft islands. */
+interface RawFold {
+  faceA: number;
+  faceB: number;
+  edgeKey: string;
+  a: Point2;
+  b: Point2;
+  kind: FoldKind;
+  angle: number;
+}
+
+interface RawIsland {
+  tris: PlacedTri[];
+  folds: RawFold[];
+}
+
+/** Find the rotation angle (over 72 steps) that best fits an island (with tab margin) inside `(maxW, maxH)`. */
+function bestIslandRotation(
+  tris: PlacedTri[],
+  maxW: number,
+  maxH: number,
+  pad: number,
+): { angle: number; fits: boolean; width: number; height: number } {
+  const pts: Point2[] = [];
+  for (const t of tris) pts.push(t.p[0], t.p[1], t.p[2]);
+
+  let bestFitAngle = 0, bestFitArea = Infinity, bestFitW = Infinity, bestFitH = Infinity;
+  let anyAngle = 0, anyArea = Infinity, anyW = Infinity, anyH = Infinity;
+
+  for (let k = 0; k < 72; k++) {
+    const a = (k * Math.PI) / 72;
+    const c = Math.cos(a), s = Math.sin(a);
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+    for (const [px, py] of pts) {
+      const rx = px * c - py * s, ry = px * s + py * c;
+      if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx;
+      if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry;
+    }
+    const w0 = xMax - xMin + pad;
+    const h0 = yMax - yMin + pad;
+    const area = w0 * h0;
+
+    // Check both portrait (0 deg) and landscape (+90 deg) orientations against (maxW, maxH)
+    if (w0 <= maxW && h0 <= maxH && area < bestFitArea) {
+      bestFitArea = area; bestFitAngle = a; bestFitW = w0; bestFitH = h0;
+    }
+    if (h0 <= maxW && w0 <= maxH && area < bestFitArea) {
+      bestFitArea = area; bestFitAngle = a + Math.PI * 0.5; bestFitW = h0; bestFitH = w0;
+    }
+    if (area < anyArea) {
+      anyArea = area;
+      // Prefer portrait orientation when storing fallback
+      if (w0 <= h0) { anyAngle = a; anyW = w0; anyH = h0; }
+      else { anyAngle = a + Math.PI * 0.5; anyW = h0; anyH = w0; }
+    }
+  }
+
+  if (bestFitArea < Infinity) {
+    return { angle: bestFitAngle, fits: true, width: bestFitW, height: bestFitH };
+  }
+  return { angle: anyAngle, fits: false, width: anyW, height: anyH };
+}
+
+/** Split an oversized connected island along its most balanced internal fold edge (tree cut). */
+function splitOversizedIsland(
+  isl: RawIsland,
+  areas: Float32Array,
+  foldedEdges: Set<string>,
+): [RawIsland, RawIsland] | null {
+  if (isl.tris.length < 2 || isl.folds.length === 0) return null;
+
+  const faceSet = new Set(isl.tris.map((t) => t.face));
+  const totalArea = isl.tris.reduce((sum, t) => sum + areas[t.face], 0);
+  const adj = new Map<number, { to: number; foldIdx: number }[]>();
+  for (const f of faceSet) adj.set(f, []);
+  for (let i = 0; i < isl.folds.length; i++) {
+    const fl = isl.folds[i];
+    if (!faceSet.has(fl.faceA) || !faceSet.has(fl.faceB)) continue;
+    adj.get(fl.faceA)!.push({ to: fl.faceB, foldIdx: i });
+    adj.get(fl.faceB)!.push({ to: fl.faceA, foldIdx: i });
+  }
+
+  let bestCut = -1;
+  let bestMaxHalf = Infinity;
+  let bestCompA: Set<number> | null = null;
+
+  for (let cutIdx = 0; cutIdx < isl.folds.length; cutIdx++) {
+    const fl = isl.folds[cutIdx];
+    // BFS from faceA without crossing cutIdx
+    const compA = new Set<number>([fl.faceA]);
+    const queue = [fl.faceA];
+    let areaA = areas[fl.faceA];
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      for (const nb of adj.get(cur) ?? []) {
+        if (nb.foldIdx === cutIdx || compA.has(nb.to)) continue;
+        compA.add(nb.to);
+        areaA += areas[nb.to];
+        queue.push(nb.to);
+      }
+    }
+    if (compA.size === 0 || compA.size === faceSet.size) continue;
+    const maxHalf = Math.max(areaA, totalArea - areaA);
+    if (maxHalf < bestMaxHalf) {
+      bestMaxHalf = maxHalf;
+      bestCut = cutIdx;
+      bestCompA = compA;
+    }
+  }
+
+  if (bestCut < 0 || !bestCompA) return null;
+  const cutFold = isl.folds[bestCut];
+  foldedEdges.delete(cutFold.edgeKey);
+
+  const trisA: PlacedTri[] = [], trisB: PlacedTri[] = [];
+  for (const t of isl.tris) {
+    if (bestCompA.has(t.face)) trisA.push(t);
+    else trisB.push(t);
+  }
+  const foldsA: RawFold[] = [], foldsB: RawFold[] = [];
+  for (let i = 0; i < isl.folds.length; i++) {
+    if (i === bestCut) continue;
+    const fl = isl.folds[i];
+    const aIn = bestCompA.has(fl.faceA);
+    const bIn = bestCompA.has(fl.faceB);
+    if (aIn && bIn) foldsA.push(fl);
+    else if (!aIn && !bIn) foldsB.push(fl);
+    else foldedEdges.delete(fl.edgeKey);
+  }
+  return [{ tris: trisA, folds: foldsA }, { tris: trisB, folds: foldsB }];
+}
+
+/** Unfold a simplified 3D mesh into non-overlapping, paper-fitted, numbered 2D papercraft islands. */
 export function unfoldPapercraft(
   points: Float32Array,
   triangles: Uint32Array,
   level: PapercraftLevel,
   colourAt: ColourAt,
-  /** The largest piece that fits the sheet, in model heights (see `fitOf` in papercraft-pdf.ts). Left out, a general limit holds. */
-  fit: { short: number; long: number } = { short: MAX_ISLAND_SHORT, long: MAX_ISLAND_LONG },
+  sheet?: SheetConstraint,
 ): PapercraftPattern {
   const faces = Math.floor(triangles.length / 3);
   if (faces < 4) throw new PapercraftError("Not enough triangles to unfold.");
 
-  // 1. Per-face 3D geometry & sampled colours
+  const sc = {
+    widthMm: sheet?.widthMm ?? DEFAULT_SHEET.widthMm,
+    heightMm: sheet?.heightMm ?? DEFAULT_SHEET.heightMm,
+    modelHeightMm: Math.max(80, sheet?.modelHeightMm ?? DEFAULT_SHEET.modelHeightMm),
+    tabMm: sheet?.tabMm ?? DEFAULT_SHEET.tabMm,
+  };
+  const sheetW = sc.widthMm / sc.modelHeightMm;
+  const sheetH = sc.heightMm / sc.modelHeightMm;
+  const tabPadNorm = (sc.tabMm * 2 + 2) / sc.modelHeightMm;
+  const maxGrowShort = Math.min(0.76, Math.max(0.18, Math.min(sheetW, sheetH) - tabPadNorm));
+  const maxGrowLong = Math.min(1.04, Math.max(0.24, Math.max(sheetW, sheetH) - tabPadNorm));
+
+  // 1. Per-face 3D geometry & un-mixed medoid facet colours
   const normals = new Float32Array(faces * 3);
   const areas = new Float32Array(faces);
   const centroids = new Float32Array(faces * 3);
@@ -411,6 +827,16 @@ export function unfoldPapercraft(
     if (points[i] < x0) x0 = points[i]; if (points[i] > x1) x1 = points[i];
     if (points[i + 2] < z0) z0 = points[i + 2]; if (points[i + 2] > z1) z1 = points[i + 2];
   }
+
+  const BARY: [number, number, number][] = [
+    [1 / 3, 1 / 3, 1 / 3],
+    [0.58, 0.21, 0.21],
+    [0.21, 0.58, 0.21],
+    [0.21, 0.21, 0.58],
+    [0.44, 0.44, 0.12],
+    [0.44, 0.12, 0.44],
+    [0.12, 0.44, 0.44],
+  ];
 
   for (let f = 0; f < faces; f++) {
     const i0 = triangles[f * 3] * 3, i1 = triangles[f * 3 + 1] * 3, i2 = triangles[f * 3 + 2] * 3;
@@ -424,19 +850,17 @@ export function unfoldPapercraft(
     const unx = nx / nl, uny = ny / nl, unz = nz / nl;
     normals[f * 3] = unx; normals[f * 3 + 1] = uny; normals[f * 3 + 2] = unz;
     areas[f] = nl * 0.5;
-    const mx = (ax + bx + cx) / 3, my = (ay + by + cy) / 3, mz = (az + bz + cz) / 3;
-    centroids[f * 3] = mx; centroids[f * 3 + 1] = my; centroids[f * 3 + 2] = mz;
+    centroids[f * 3] = (ax + bx + cx) / 3;
+    centroids[f * 3 + 1] = (ay + by + cy) / 3;
+    centroids[f * 3 + 2] = (az + bz + cz) / 3;
 
-    // Sample 4 interior points for stable representative facet colour
-    const samples: [number, number, number][] = [
-      colourAt(mx, my, mz, unx, uny, unz),
-      colourAt((mx + ax) * 0.5, (my + ay) * 0.5, (mz + az) * 0.5, unx, uny, unz),
-      colourAt((mx + bx) * 0.5, (my + by) * 0.5, (mz + bz) * 0.5, unx, uny, unz),
-      colourAt((mx + cx) * 0.5, (my + cy) * 0.5, (mz + cz) * 0.5, unx, uny, unz),
-    ];
-    colours[f * 3] = Math.round((samples[0][0] + samples[1][0] + samples[2][0] + samples[3][0]) / 4);
-    colours[f * 3 + 1] = Math.round((samples[0][1] + samples[1][1] + samples[2][1] + samples[3][1]) / 4);
-    colours[f * 3 + 2] = Math.round((samples[0][2] + samples[1][2] + samples[2][2] + samples[3][2]) / 4);
+    const samples = BARY.map(([w0, w1, w2]) =>
+      colourAt(ax * w0 + bx * w1 + cx * w2, ay * w0 + by * w1 + cy * w2, az * w0 + bz * w1 + cz * w2, unx, uny, unz),
+    );
+    const col = dominantFacetColour(samples);
+    colours[f * 3] = col[0];
+    colours[f * 3 + 1] = col[1];
+    colours[f * 3 + 2] = col[2];
   }
 
   // 2. Manifold half-edge adjacency & signed dihedral angles
@@ -458,7 +882,6 @@ export function unfoldPapercraft(
     const [h1, h2] = list;
     const u1 = triangles[h1.face * 3 + h1.edge], v1 = triangles[h1.face * 3 + ((h1.edge + 1) % 3)];
     const u2 = triangles[h2.face * 3 + h2.edge], v2 = triangles[h2.face * 3 + ((h2.edge + 1) % 3)];
-    // Only join opposite-oriented half-edges (consistent manifold orientation)
     if (u1 !== v2 || v1 !== u2) continue;
     const ax = points[u1 * 3], ay = points[u1 * 3 + 1], az = points[u1 * 3 + 2];
     const bx = points[v1 * 3], by = points[v1 * 3 + 1], bz = points[v1 * 3 + 2];
@@ -477,7 +900,6 @@ export function unfoldPapercraft(
     twins[h2.face * 3 + h2.edge] = { face: h1.face, edge: h1.edge, angle, kind, length: len };
   }
 
-  /** Place triangle `f` rigidly in 2D across `parent`'s edge `e` (pA -> pB). */
   const unfoldAcross = (pA: Point2, pB: Point2, vA: number, vB: number, vD: number): Point2 => {
     const ax = points[vA * 3], ay = points[vA * 3 + 1], az = points[vA * 3 + 2];
     const bx = points[vB * 3], by = points[vB * 3 + 1], bz = points[vB * 3 + 2];
@@ -493,12 +915,10 @@ export function unfoldPapercraft(
     const e2x = pB[0] - pA[0], e2y = pB[1] - pA[1];
     const L2 = Math.hypot(e2x, e2y) || 1;
     const u2x = e2x / L2, u2y = e2y / L2;
-    // Right normal of CCW edge pA -> pB puts the twin triangle cleanly outside `parent`
     const r2x = u2y, r2y = -u2x;
     return [pA[0] + along * u2x + perp * r2x, pA[1] + along * u2y + perp * r2y];
   };
 
-  /** Place the seed triangle of a new island with edge 0 -> 1 along +X. */
   const placeSeed = (f: number): [Point2, Point2, Point2] => {
     const v0 = triangles[f * 3], v1 = triangles[f * 3 + 1], v2 = triangles[f * 3 + 2];
     const ax = points[v0 * 3], ay = points[v0 * 3 + 1], az = points[v0 * 3 + 2];
@@ -514,25 +934,19 @@ export function unfoldPapercraft(
     return [[0, 0], [L, 0], [along, perp]];
   };
 
-  // 3. Greedy collision-free island growth (largest faces seeded first)
+  // 3. Greedy collision-free, paper-aware island growth
   const { maxPerIsland } = PAPERCRAFT_LEVELS[level];
   const order = Array.from({ length: faces }, (_, i) => i).sort((a, b) => areas[b] - areas[a]);
   const visited = new Uint8Array(faces);
   const owner = new Int16Array(faces).fill(-1);
   const foldedEdges = new Set<string>();
-
-  interface RawIsland {
-    tris: PlacedTri[];
-    folds: { a: Point2; b: Point2; kind: FoldKind; angle: number }[];
-    faceToLocal: Map<number, [Point2, Point2, Point2]>;
-  }
   const rawIslands: RawIsland[] = [];
 
   for (const seed of order) {
     if (visited[seed]) continue;
     const seedP = placeSeed(seed);
     const tris: PlacedTri[] = [{ face: seed, p: seedP }];
-    const folds: RawIsland["folds"] = [];
+    const folds: RawFold[] = [];
     const faceToLocal = new Map<number, [Point2, Point2, Point2]>([[seed, seedP]]);
     visited[seed] = 1;
 
@@ -560,7 +974,6 @@ export function unfoldPapercraft(
     pushNeighbors(seed);
 
     while (frontier.length > 0 && tris.length < maxPerIsland) {
-      // Remove any candidates whose target face was already absorbed
       for (let i = frontier.length - 1; i >= 0; i--) {
         if (visited[frontier[i].childFace]) frontier.splice(i, 1);
       }
@@ -577,7 +990,6 @@ export function unfoldPapercraft(
         const pA = parentP[cand.parentEdge], pB = parentP[(cand.parentEdge + 1) % 3];
         const vA = triangles[cand.parentFace * 3 + cand.parentEdge];
         const vB = triangles[cand.parentFace * 3 + ((cand.parentEdge + 1) % 3)];
-        // In child, edge childEdge runs vB -> vA, so third vertex is (childEdge + 2) % 3
         const vD = triangles[cand.childFace * 3 + ((cand.childEdge + 2) % 3)];
         const qD = unfoldAcross(pA, pB, vA, vB, vD);
 
@@ -590,11 +1002,12 @@ export function unfoldPapercraft(
         const nMinY = Math.min(minY, qD[1]), nMaxY = Math.max(maxY, qD[1]);
         const w = nMaxX - nMinX, h = nMaxY - nMinY;
         const shortSide = Math.min(w, h), longSide = Math.max(w, h);
-        if (shortSide > fit.short || longSide > fit.long) continue;
+        // Fast AABB bound; if slightly over axis-aligned bound, allow only if a rotated fit still clears the sheet
+        if (shortSide > maxGrowShort * 1.15 || longSide > maxGrowLong * 1.15) continue;
 
         const prevArea = (maxX - minX) * (maxY - minY);
         const nextArea = w * h;
-        const score = cand.twin.length * 2.4 - Math.abs(cand.twin.angle) * 0.14 - (nextArea - prevArea) * 1.4;
+        const score = cand.twin.length * 2.4 - Math.abs(cand.twin.angle) * 0.14 - (nextArea - prevArea) * 1.6;
         if (score <= bestScore) continue;
 
         let hits = false;
@@ -602,6 +1015,11 @@ export function unfoldPapercraft(
           if (triOverlap(childP, existing.p)) { hits = true; break; }
         }
         if (hits) continue;
+
+        if (shortSide > maxGrowShort || longSide > maxGrowLong) {
+          const check = bestIslandRotation([...tris, { face: cand.childFace, p: childP }], sheetW, sheetH, tabPadNorm);
+          if (!check.fits) continue;
+        }
 
         bestScore = score;
         bestIdx = i;
@@ -615,68 +1033,164 @@ export function unfoldPapercraft(
       tris.push({ face: chosen.childFace, p: bestPts });
       faceToLocal.set(chosen.childFace, bestPts);
       const parentP = faceToLocal.get(chosen.parentFace)!;
+      const u = triangles[chosen.parentFace * 3 + chosen.parentEdge];
+      const v = triangles[chosen.parentFace * 3 + ((chosen.parentEdge + 1) % 3)];
+      const ek = edgeKey(u, v);
       folds.push({
+        faceA: chosen.parentFace,
+        faceB: chosen.childFace,
+        edgeKey: ek,
         a: parentP[chosen.parentEdge],
         b: parentP[(chosen.parentEdge + 1) % 3],
         kind: chosen.twin.kind,
         angle: chosen.twin.angle,
       });
-      const u = triangles[chosen.parentFace * 3 + chosen.parentEdge];
-      const v = triangles[chosen.parentFace * 3 + ((chosen.parentEdge + 1) % 3)];
-      foldedEdges.add(edgeKey(u, v));
+      foldedEdges.add(ek);
       [minX, maxX, minY, maxY] = bestBounds;
       pushNeighbors(chosen.childFace);
     }
 
-    rawIslands.push({ tris, folds, faceToLocal });
+    rawIslands.push({ tris, folds });
   }
 
-  // 4. Sort islands largest area first, rotate each to minimum bounding box, and build pieces
+  // 3a. Absorb tiny orphan islands (1..4 triangles) into an adjacent island when collision-free & sheet-fitting
+  const mergeSmallIslands = () => {
+    for (let pass = 0; pass < 4; pass++) {
+      let mergedAny = false;
+      const faceOwner = new Map<number, { islIdx: number; p: [Point2, Point2, Point2] }>();
+      for (let i = 0; i < rawIslands.length; i++) {
+        for (const t of rawIslands[i].tris) faceOwner.set(t.face, { islIdx: i, p: t.p });
+      }
+
+      // Try smallest islands first
+      const idxs = rawIslands.map((_, i) => i).sort((a, b) => rawIslands[a].tris.length - rawIslands[b].tris.length);
+      const dead = new Set<number>();
+
+      for (const bIdx of idxs) {
+        if (dead.has(bIdx)) continue;
+        const islB = rawIslands[bIdx];
+        if (islB.tris.length === 0 || islB.tris.length > 4) continue;
+
+        let bestMerge: { aIdx: number; newTris: PlacedTri[]; newFolds: RawFold[]; joinFold: RawFold; area: number } | null = null;
+
+        for (const tB of islB.tris) {
+          for (let eB = 0; eB < 3; eB++) {
+            const tw = twins[tB.face * 3 + eB];
+            if (!tw) continue;
+            const target = faceOwner.get(tw.face);
+            if (!target || target.islIdx === bIdx || dead.has(target.islIdx)) continue;
+            const aIdx = target.islIdx;
+            const islA = rawIslands[aIdx];
+            if (islA.tris.length + islB.tris.length > maxPerIsland + 4) continue;
+
+            // Rigid 2D alignment mapping B's edge (b0 -> b1) onto A's opposite edge (a1 -> a0)
+            const a0 = target.p[tw.edge], a1 = target.p[(tw.edge + 1) % 3];
+            const b0 = tB.p[eB], b1 = tB.p[(eB + 1) % 3];
+            const vax = a0[0] - a1[0], vay = a0[1] - a1[1], la = Math.hypot(vax, vay) || 1;
+            const vbx = b1[0] - b0[0], vby = b1[1] - b0[1], lb = Math.hypot(vbx, vby) || 1;
+            const uax = vax / la, uay = vay / la, ubx = vbx / lb, uby = vby / lb;
+            const cos = ubx * uax + uby * uay;
+            const sin = ubx * uay - uby * uax;
+            const mapPt = (p: Point2): Point2 => {
+              const dx = p[0] - b0[0], dy = p[1] - b0[1];
+              return [a1[0] + dx * cos - dy * sin, a1[1] + dx * sin + dy * cos];
+            };
+
+            const shiftedTris: PlacedTri[] = islB.tris.map((t) => ({
+              face: t.face,
+              p: [mapPt(t.p[0]), mapPt(t.p[1]), mapPt(t.p[2])],
+            }));
+
+            let hits = false;
+            for (const st of shiftedTris) {
+              for (const at of islA.tris) {
+                if (triOverlap(st.p, at.p)) { hits = true; break; }
+              }
+              if (hits) break;
+            }
+            if (hits) continue;
+
+            const combined = [...islA.tris, ...shiftedTris];
+            const rot = bestIslandRotation(combined, sheetW, sheetH, tabPadNorm);
+            if (!rot.fits) continue;
+
+            const boxArea = rot.width * rot.height;
+            if (!bestMerge || boxArea < bestMerge.area) {
+              const u = triangles[tw.face * 3 + tw.edge];
+              const v = triangles[tw.face * 3 + ((tw.edge + 1) % 3)];
+              const ek = edgeKey(u, v);
+              bestMerge = {
+                aIdx,
+                newTris: shiftedTris,
+                newFolds: islB.folds.map((fl) => ({ ...fl, a: mapPt(fl.a), b: mapPt(fl.b) })),
+                joinFold: { faceA: tw.face, faceB: tB.face, edgeKey: ek, a: a0, b: a1, kind: tw.kind, angle: tw.angle },
+                area: boxArea,
+              };
+            }
+          }
+        }
+
+        if (bestMerge) {
+          const islA = rawIslands[bestMerge.aIdx];
+          islA.tris.push(...bestMerge.newTris);
+          islA.folds.push(...bestMerge.newFolds, bestMerge.joinFold);
+          foldedEdges.add(bestMerge.joinFold.edgeKey);
+          for (const st of bestMerge.newTris) faceOwner.set(st.face, { islIdx: bestMerge.aIdx, p: st.p });
+          dead.add(bIdx);
+          mergedAny = true;
+        }
+      }
+
+      if (!mergedAny) break;
+      for (let i = rawIslands.length - 1; i >= 0; i--) {
+        if (dead.has(i)) rawIslands.splice(i, 1);
+      }
+    }
+  };
+  mergeSmallIslands();
+
+  // 3b. Guarantee every multi-triangle island fits cleanly on ONE sheet (with full tab clearance)
+  const fittedIslands: RawIsland[] = [];
+  const queue = [...rawIslands];
+  while (queue.length > 0) {
+    const isl = queue.shift()!;
+    const rot = bestIslandRotation(isl.tris, sheetW, sheetH, tabPadNorm);
+    if (rot.fits || isl.tris.length <= 1) {
+      fittedIslands.push(isl);
+    } else {
+      const split = splitOversizedIsland(isl, areas, foldedEdges);
+      if (split) {
+        queue.push(split[0], split[1]);
+      } else {
+        fittedIslands.push(isl);
+      }
+    }
+  }
+
+  // 4. Sort islands largest area first, rotate each into its optimal paper-fitting orientation
   const islandArea = (isl: RawIsland) => isl.tris.reduce((sum, t) => sum + areas[t.face], 0);
-  rawIslands.sort((a, b) => islandArea(b) - islandArea(a));
+  fittedIslands.sort((a, b) => islandArea(b) - islandArea(a));
 
-  const pieces: PaperPiece[] = rawIslands.map((isl, idx) => {
+  const pieces: PaperPiece[] = fittedIslands.map((isl, idx) => {
     for (const t of isl.tris) owner[t.face] = idx;
+    const { angle: bestAngle } = bestIslandRotation(isl.tris, sheetW, sheetH, tabPadNorm);
 
-    // Pick rotation angle (36 steps) that minimizes bounding box area
-    const allPts: Point2[] = [];
-    for (const t of isl.tris) allPts.push(t.p[0], t.p[1], t.p[2]);
-    let bestAngle = 0, bestArea = Infinity;
-    for (let k = 0; k < 36; k++) {
-      const a = (k * Math.PI) / 36, c = Math.cos(a), s = Math.sin(a);
-      let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-      for (const [px, py] of allPts) {
+    const c = Math.cos(bestAngle), s = Math.sin(bestAngle);
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+    for (const t of isl.tris) {
+      for (const [px, py] of t.p) {
         const rx = px * c - py * s, ry = px * s + py * c;
         if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx;
         if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry;
       }
-      const boxA = (xMax - xMin) * (yMax - yMin);
-      // A sheet is taller than it is wide, so the long side of a piece stands upright: lying across, a piece that fits would
-      // spill onto a second sheet.
-      // Among the angles, one at which the piece fits the sheet comes before a smaller box that does not.
-      const long = Math.max(xMax - xMin, yMax - yMin), short = Math.min(xMax - xMin, yMax - yMin);
-      const score = boxA + (long > fit.long + 1e-9 || short > fit.short + 1e-9 ? 1e6 : 0);
-      if (score < bestArea) { bestArea = score; bestAngle = xMax - xMin > yMax - yMin ? a + Math.PI / 2 : a; }
-    }
-
-    const c = Math.cos(bestAngle), s = Math.sin(bestAngle);
-    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-    for (const [px, py] of allPts) {
-      const rx = px * c - py * s, ry = px * s + py * c;
-      if (rx < xMin) xMin = rx; if (rx > xMax) xMax = rx;
-      if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry;
     }
     const tx = (p: Point2): Point2 => [p[0] * c - p[1] * s - xMin, p[0] * s + p[1] * c - yMin];
 
-    const transformedTris: PaperTri[] = isl.tris.map((t) => {
-      const tp: [Point2, Point2, Point2] = [tx(t.p[0]), tx(t.p[1]), tx(t.p[2])];
-      isl.faceToLocal.set(t.face, tp);
-      return {
-        face: t.face,
-        p: tp,
-        colour: [colours[t.face * 3], colours[t.face * 3 + 1], colours[t.face * 3 + 2]],
-      };
-    });
+    const transformedTris: PaperTri[] = isl.tris.map((t) => ({
+      face: t.face,
+      p: [tx(t.p[0]), tx(t.p[1]), tx(t.p[2])],
+      colour: [colours[t.face * 3], colours[t.face * 3 + 1], colours[t.face * 3 + 2]],
+    }));
     const transformedFolds: PaperFold[] = isl.folds.map((fl) => ({
       a: tx(fl.a),
       b: tx(fl.b),
@@ -723,7 +1237,6 @@ export function unfoldPapercraft(
 
         const a = tri.p[e], b = tri.p[(e + 1) % 3];
         const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1;
-        // Outward normal of CCW edge a -> b is right normal (dy/len, -dx/len)
         const out: Point2 = [dy / len, -dx / len];
         const tw = twins[tri.face * 3 + e];
         const to = tw ? owner[tw.face] : -1;
@@ -755,15 +1268,14 @@ export function unfoldPapercraft(
     }
   }
 
-  // Choose which side of each cut pair gets the glue tab so it avoids overlapping its island's faces
   const islandTris2d = pieces.map((p) => p.triangles.map((t) => t.p));
-  const TEST_DEPTH = 0.026; // ~6.5 mm at 25 cm tall
+  const testDepth = sc.tabMm / sc.modelHeightMm;
   for (const pair of cutPairs) {
     if (!pair) continue;
     const { sideA, sideB } = pair;
     const testSide = (side: { piece: number; cut: PaperCut }) => {
       for (const scale of [1, 0.72, 0.48]) {
-        const q = tabQuad(side.cut.a, side.cut.b, side.cut.out, TEST_DEPTH * scale);
+        const q = tabQuad(side.cut.a, side.cut.b, side.cut.out, testDepth * scale);
         if (!tabHitsIsland(q, islandTris2d[side.piece])) return scale;
       }
       return 0;
