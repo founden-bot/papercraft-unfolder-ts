@@ -1,0 +1,11 @@
+Start with piece A.
+1. Glue piece F to A at tabs 5, 6, 7, 10
+2. Glue piece B to A, F at tabs 1, 11, 18, 20, 21, 22, 25
+3. Glue piece I to A at tabs 4, 9, 14
+4. Glue piece E to A, B, I at tabs 12, 19, 70
+5. Glue piece D to E, I, A at tabs 15, 44, 45, 48, 55, 56, 57, 58, 59, 60, 63, 64
+6. Glue piece G to D, A, F at tabs 16, 53, 61, 62, 73
+7. Glue piece C to G, E, D at tabs 29, 33, 34, 35, 36, 40, 41, 43
+8. Glue piece H to B, E, C at tabs 23, 24, 30, 32, 38, 42, 66, 69
+9. Glue piece J to F, G, C, H at tabs 39, 71, 75, 76, 77, 78, 79
+10. Glue piece K to D, A at tabs 13, 49, 52

@@ -150,7 +150,102 @@ export async function simplifyForPapercraft(
   for (let v = 0; v < remap.length; v++) {
     if (remap[v] !== 0xffffffff) kept.set(made.points.subarray(v * 3, v * 3 + 3), remap[v] * 3);
   }
-  return normalizeMesh(kept, made.triangles);
+  const low = normalizeMesh(kept, made.triangles), clean = foldable(low.points, low.triangles);
+  return normalizeMesh(clean.points, clean.triangles);
+}
+
+/**
+ * Takes out what paper cannot be: a fin (two faces lying on each other, all that is left of an ear once it has no thickness), and a
+ * sliver narrower than `least` model heights, whose shortest edge is closed. An edge is closed only where the surface stays whole
+ * and no neighbouring face turns over.
+ */
+export function foldable(points: Float32Array, triangles: Uint32Array, least = 0.016): { points: Float32Array; triangles: Uint32Array } {
+  const P = points.slice();
+  let faces: [number, number, number][] = [];
+  for (let i = 0; i < triangles.length; i += 3) faces.push([triangles[i], triangles[i + 1], triangles[i + 2]]);
+  const at = (v: number): [number, number, number] => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]];
+  const apart = (u: number, v: number) => Math.hypot(P[u * 3] - P[v * 3], P[u * 3 + 1] - P[v * 3 + 1], P[u * 3 + 2] - P[v * 3 + 2]);
+  const normal = (f: [number, number, number]): [number, number, number] => {
+    const [a, b, c] = f.map(at), u = b.map((x, k) => x - a[k]), w = c.map((x, k) => x - a[k]);
+    return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  };
+  const narrow = (f: [number, number, number]) => Math.hypot(...normal(f)) / Math.max(apart(f[0], f[1]), apart(f[1], f[2]), apart(f[2], f[0]), 1e-12);
+  const dropFins = () => {
+    for (;;) {
+      const twice = new Map<string, number[]>();
+      faces.forEach((f, i) => { const key = [...f].sort((a, b) => a - b).join(); twice.set(key, [...(twice.get(key) ?? []), i]); });
+      const out = new Set([...twice.values()].filter((l) => l.length > 1).flatMap((l) => l.slice(0, l.length - (l.length % 2))));
+      if (!out.size) return;
+      faces = faces.filter((_, i) => !out.has(i));
+    }
+  };
+  const close = (keep: number, drop: number): boolean => {
+    const near = (v: number) => new Set(faces.filter((f) => f.includes(v)).flat().filter((n) => n !== v));
+    const a = near(keep), b = near(drop);
+    if ([...a].filter((n) => b.has(n)).length !== 2) return false;
+    const moved = faces.filter((f) => f.includes(drop) && !f.includes(keep));
+    for (const f of moved) {
+      const was = normal(f), now = normal(f.map((v) => (v === drop ? keep : v)) as [number, number, number]);
+      const cos = (was[0] * now[0] + was[1] * now[1] + was[2] * now[2]) / (Math.hypot(...was) * Math.hypot(...now) || 1);
+      if (cos < 0.3) return false;
+    }
+    faces = faces.filter((f) => !(f.includes(drop) && f.includes(keep))).map((f) => f.map((v) => (v === drop ? keep : v)) as [number, number, number]);
+    return true;
+  };
+
+  dropFins();
+  const left = new Set<string>();
+  for (let guard = 0; guard < 200 && faces.length > 12; guard++) {
+    const worst = faces.filter((f) => !left.has(f.join()) && narrow(f) < least).sort((f, g) => narrow(f) - narrow(g))[0];
+    if (!worst) break;
+    const edges = [[0, 1], [1, 2], [2, 0]].map(([i, k]) => [worst[i], worst[k]]).sort((x, y) => apart(x[0], x[1]) - apart(y[0], y[1]));
+    if (!edges.slice(0, 2).some(([u, v]) => close(u, v) || close(v, u))) left.add(worst.join());
+    else dropFins();
+  }
+  return apartWhereTouching(P, faces);
+}
+
+/**
+ * Two legs that touch along a line share an edge four faces use, and an unfolder cannot number such an edge. The faces are paired
+ * the way each leg closes on itself, and every leg gets corners of its own at the same place.
+ */
+function apartWhereTouching(P: Float32Array, faces: [number, number, number][]): { points: Float32Array; triangles: Uint32Array } {
+  const at = (v: number) => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]];
+  const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const less = (a: number[], b: number[]) => a.map((x, k) => x - b[k]);
+  const normals = faces.map(([a, b, c]) => { const n = cross(less(at(b), at(a)), less(at(c), at(a))), l = Math.hypot(...n) || 1; return n.map((x) => x / l); });
+  const lists = new Map<string, { face: number; from: number; to: number }[]>();
+  faces.forEach((f, face) => [0, 1, 2].forEach((e) => {
+    const from = f[e], to = f[(e + 1) % 3], key = from < to ? `${from}_${to}` : `${to}_${from}`;
+    lists.set(key, [...(lists.get(key) ?? []), { face, from, to }]);
+  }));
+  // Corners that belong together: a corner is a face times three plus its place in the face.
+  const root = Array.from({ length: faces.length * 3 }, (_, i) => i);
+  const top = (i: number): number => (root[i] === i ? i : (root[i] = top(root[i])));
+  const corner = (face: number, v: number) => face * 3 + faces[face].indexOf(v);
+  for (const list of lists.values()) {
+    const ways = list.filter((h) => h.from < h.to), back = list.filter((h) => h.from > h.to);
+    while (ways.length && back.length) {
+      // The sharpest solid angle first: that is one leg's own two sides, never one side of each leg.
+      let best = { i: 0, k: 0, turn: -Infinity };
+      ways.forEach((h, i) => back.forEach((g, k) => {
+        const along = less(at(h.to), at(h.from)), l = Math.hypot(...along) || 1;
+        const turn = Math.atan2(dot(cross(normals[h.face], normals[g.face]), along) / l, dot(normals[h.face], normals[g.face]));
+        if (turn > best.turn) best = { i, k, turn };
+      }));
+      const [h] = ways.splice(best.i, 1), [g] = back.splice(best.k, 1);
+      for (const v of [h.from, h.to]) root[top(corner(h.face, v))] = top(corner(g.face, v));
+    }
+  }
+  const ids = new Map<number, number>(), points: number[] = [], triangles = new Uint32Array(faces.length * 3);
+  faces.forEach((f, face) => f.forEach((v, k) => {
+    const group = top(face * 3 + k);
+    let id = ids.get(group);
+    if (id === undefined) { id = points.length / 3; ids.set(group, id); points.push(...at(v)); }
+    triangles[face * 3 + k] = id;
+  }));
+  return { points: new Float32Array(points), triangles };
 }
 
 /** Remove degenerate triangles and normalize so yMin = 0, height = 1, centred in X and Z. */
@@ -299,6 +394,8 @@ export function unfoldPapercraft(
   triangles: Uint32Array,
   level: PapercraftLevel,
   colourAt: ColourAt,
+  /** The largest piece that fits the sheet, in model heights (see `fitOf` in papercraft-pdf.ts). Left out, a general limit holds. */
+  fit: { short: number; long: number } = { short: MAX_ISLAND_SHORT, long: MAX_ISLAND_LONG },
 ): PapercraftPattern {
   const faces = Math.floor(triangles.length / 3);
   if (faces < 4) throw new PapercraftError("Not enough triangles to unfold.");
@@ -493,7 +590,7 @@ export function unfoldPapercraft(
         const nMinY = Math.min(minY, qD[1]), nMaxY = Math.max(maxY, qD[1]);
         const w = nMaxX - nMinX, h = nMaxY - nMinY;
         const shortSide = Math.min(w, h), longSide = Math.max(w, h);
-        if (shortSide > MAX_ISLAND_SHORT || longSide > MAX_ISLAND_LONG) continue;
+        if (shortSide > fit.short || longSide > fit.long) continue;
 
         const prevArea = (maxX - minX) * (maxY - minY);
         const nextArea = w * h;
@@ -554,7 +651,12 @@ export function unfoldPapercraft(
         if (ry < yMin) yMin = ry; if (ry > yMax) yMax = ry;
       }
       const boxA = (xMax - xMin) * (yMax - yMin);
-      if (boxA < bestArea) { bestArea = boxA; bestAngle = a; }
+      // A sheet is taller than it is wide, so the long side of a piece stands upright: lying across, a piece that fits would
+      // spill onto a second sheet.
+      // Among the angles, one at which the piece fits the sheet comes before a smaller box that does not.
+      const long = Math.max(xMax - xMin, yMax - yMin), short = Math.min(xMax - xMin, yMax - yMin);
+      const score = boxA + (long > fit.long + 1e-9 || short > fit.short + 1e-9 ? 1e6 : 0);
+      if (score < bestArea) { bestArea = score; bestAngle = xMax - xMin > yMax - yMin ? a + Math.PI / 2 : a; }
     }
 
     const c = Math.cos(bestAngle), s = Math.sin(bestAngle);

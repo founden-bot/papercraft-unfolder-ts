@@ -1,27 +1,85 @@
-# papercraft-unfolder-ts
+# Papercraft unfolder
 
-Exact **rigid 2D papercraft mesh unfolder** in TypeScript (browser Web Worker friendly):
+Turns a 3D model (STL or OBJ) into a papercraft template you can print, cut, fold and glue. Free and open source (MIT), written in TypeScript. It runs on your own computer with Node, or inside a web page. No Windows program, no account, nothing uploaded.
 
-- **0.00000% edge length distortion:** Unfolds every triangle with exact rigid 2D placement (no stretching) and zero-overlap collision checks so glued edges meet cleanly on real cardstock.
-- **Signed 3D dihedral fold classification:** Automatically separates mountain folds (dashed) from valley folds (blue dash-dot) and flat interior edges.
-- **Clearance-checked numbered glue tabs:** Generates trapezoidal glue tabs only where neighbor geometry clears, with contrasting edge numbers (white ink on dark facets).
-- **Real-size A4 & US Letter PDF + layered Cricut/Silhouette SVG:** Includes 20 mm scale calibration bar, color or lines-only (for colored cardstock) mode, and assembly order.
+![A potted cactus made of 136 flat faces, and the eight A4 sheets it unfolds into](examples/potted-cactus.jpg)
 
-## Try it live in your browser (free, zero upload)
+The picture shows [`examples/potted-cactus.stl`](examples/potted-cactus.stl) and the sheets this program made of it: 15,928 triangles became 136 faces, in 11 pieces, on 8 sheets of A4, for a cactus 25 cm tall. See the [PDF](examples/potted-cactus.pdf), the [SVG](examples/potted-cactus.svg) and the [gluing order](examples/potted-cactus-order.txt).
 
-- **Unfold your own GLB / OBJ / STL / FBX / BLEND for free:** [Almighty 3D Model to Papercraft](https://almighty.you/3d-model-to-papercraft)
-- **Turn any photo or drawing into a low-poly papercraft template (preview first, $5 only if kept):**
-  - English: [Almighty Papercraft Maker](https://almighty.you/papercraft-maker)
-  - 日本語: [ペーパークラフト展開図作成](https://almighty.you/ja/papercraft-maker)
-  - 한국어: [페이퍼크래프트 종이모형 도안 만들기](https://almighty.you/ko/papercraft-maker)
-  - 繁體中文: [立體紙模型展開圖製作](https://almighty.you/zh-tw/papercraft-maker)
+## Use it without installing anything
 
-## Related open-source & browser makers
+The same kind of unfolding runs free in the browser at **[almighty.you/3d-model-to-papercraft](https://almighty.you/3d-model-to-papercraft)**. It also opens GLB, FBX and Blender files, and your model stays on your computer.
 
-- [mesh-to-plush-pattern](https://github.com/founden-bot/mesh-to-plush-pattern) (ARAP 3D-to-2D plush sewing pattern unfolder)
-- [12-Expression Chat Sticker Pack Maker (LINE / WhatsApp / KakaoTalk / Discord)](https://almighty.you/sticker-pack-maker)
-- [Character Turnaround Sheet + Rigged 3D](https://almighty.you/character-turnaround-sheet)
+No 3D model yet? **[The papercraft maker](https://almighty.you/papercraft-maker)** makes one from a photo or a drawing and shows you the result first. It costs $5, and only if you keep it. Also in [日本語](https://almighty.you/ja/papercraft-maker), [한국어](https://almighty.you/ko/papercraft-maker) and [繁體中文](https://almighty.you/zh-tw/papercraft-maker).
 
-## License
+## Use it on your computer
 
-MIT
+You need [Node](https://nodejs.org) 22.18 or newer.
+
+```sh
+git clone https://github.com/founden-bot/papercraft-unfolder-ts
+cd papercraft-unfolder-ts
+npm install
+node src/cli.ts examples/potted-cactus.stl --height 250 --colour 8fbf6b --out my-cactus
+```
+
+You get three files:
+
+| File | What it is for |
+| --- | --- |
+| `potted-cactus.pdf` | Real-size sheets to print at 100% |
+| `potted-cactus.svg` | The same shapes for a cutting machine (Cricut, Silhouette) |
+| `potted-cactus-order.txt` | Which piece to glue next, and at which tabs |
+
+Options:
+
+| Option | Values | Without it |
+| --- | --- | --- |
+| `--height` | height of the finished model, 50 to 1000 mm | 250 |
+| `--detail` | `easy`, `classic`, `detailed` | `classic` |
+| `--paper` | `a4`, `letter` | `a4` |
+| `--colour` | one colour, such as `e8b44c` | lines only, for coloured paper |
+| `--up` | `y` or `z`: which way is up in the model's file | `z` for STL, `y` for OBJ |
+
+`easy` has the fewest, largest faces. Start there if this is your first papercraft.
+
+## Read the sheets
+
+- **Solid line:** cut.
+- **Dashed line:** fold away from you.
+- **Blue dash-dot line:** fold towards you.
+- **Number on an edge:** glue it to the edge with the same number.
+- **Letter:** the name of the piece, used in the gluing order.
+- **20 mm bar in the corner:** measure it after printing. If it is not 20 mm, your printer scaled the page.
+
+## Use it in your own program
+
+```ts
+import { fitOf, PAPERCRAFT_LEVELS, papercraftPdf, readModel, simplifyForPapercraft, unfoldPapercraft } from "./src/index.ts";
+
+const mesh = readModel(bytes, "model.stl");
+const low = await simplifyForPapercraft(mesh.points, mesh.triangles, PAPERCRAFT_LEVELS.easy.target);
+const pattern = unfoldPapercraft(low.points, low.triangles, "easy", () => [232, 180, 76], fitOf(250, "a4"));
+```
+
+`pattern` holds the pieces, folds, tabs and edge numbers. `papercraftPdf`, `papercraftSvg` and `assemblyOrder` turn it into files. Everything except `src/cli.ts` also works in a browser.
+
+## How it works
+
+1. **Simplify.** The model is reduced to a small number of flat faces. Fins and slivers too thin to fold are taken out, and parts that only touch are separated, so every edge has exactly one partner.
+2. **Unfold.** Faces are laid flat next to each other one by one. Each keeps its exact size, and a face that would overlap another starts a new piece.
+3. **Fit the paper.** Pieces are kept small enough for the page at the height you chose, and turned to the angle that fits.
+4. **Add tabs and numbers.** Each glued edge gets one tab where there is room for it, and a number on both sides.
+
+## What it does not do
+
+- You cannot move the seams by hand. If you want that, look at [Pepakura Designer](https://pepakura.tamasoft.co.jp/pepakura_designer/) (Windows), [Unfolder](https://www.unfolder.app/) (Mac), [papercraft](https://github.com/rodrigorc/papercraft) (open source, desktop) or Blender's Export Paper Model extension.
+- It prints one flat colour, not the model's picture texture. The [browser version](https://almighty.you/3d-model-to-papercraft) prints the model's colours.
+- A face larger than the page is printed across several sheets with a 10 mm overlap, for you to tape together. Above about 40 cm tall, choose `classic` or `detailed`, which have smaller faces.
+- The tests check the geometry: sizes, overlaps, and a partner for every edge. They cannot tell you how nice a model is to build.
+
+## Related
+
+- [mesh-to-plush-pattern](https://github.com/founden-bot/mesh-to-plush-pattern): the same idea for fabric, a 3D model into a plush sewing pattern.
+
+Made by [Almighty](https://almighty.you). The example model is CC0. The code is MIT.

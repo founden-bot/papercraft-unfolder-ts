@@ -5,8 +5,8 @@
  * ISOMORPHIC, zero dependencies.
  */
 
-import { PAPERS, type PagePicture, type Paper } from "./plush-pdf";
-import { tabQuad, type PaperPiece, type PapercraftPattern, type Point2 } from "./papercraft";
+import { PAPERS, type PagePicture, type Paper } from "./paper.ts";
+import { tabQuad, type PaperPiece, type PapercraftPattern, type Point2 } from "./papercraft.ts";
 
 export { PAPERS };
 export type { PagePicture, Paper };
@@ -34,6 +34,12 @@ export interface PlacedIsland {
   width: number;
   height: number;
   tabDepthMm: number;
+}
+
+/** The largest piece that fits one sheet with its glue tabs, in model heights: pass it to `unfoldPapercraft`. */
+export function fitOf(heightMm: number, paper: Paper): { short: number; long: number } {
+  const { width, height } = PAPERS[paper], tabs = TAB_MM * 2;
+  return { short: (width - MARGIN * 2 - tabs) / heightMm, long: (height - MARGIN * 2 - HEAD - tabs) / heightMm };
 }
 
 function measureIsland(piece: PaperPiece, heightMm: number): PlacedIsland {

@@ -1,20 +1,15 @@
 {
   "name": "papercraft-unfolder-ts",
-  "version": "1.0.0",
-  "description": "Exact rigid 2D papercraft mesh unfolder in TypeScript (0% distortion, mountain/valley folds, numbered glue tabs, A4/Letter PDF & SVG).",
+  "version": "1.1.0",
+  "description": "Unfold an STL or OBJ into a printable papercraft template: real-size PDF and SVG with fold lines, numbered glue tabs and a gluing order. TypeScript, for Node and the browser.",
   "license": "MIT",
   "type": "module",
   "main": "src/index.ts",
+  "bin": { "papercraft-unfold": "src/cli.ts" },
+  "engines": { "node": ">=22.18" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "meshoptimizer": "^1.3.0" },
   "homepage": "https://almighty.you/3d-model-to-papercraft",
-  "keywords": [
-    "papercraft",
-    "pepakura",
-    "mesh-unfolding",
-    "low-poly",
-    "svg",
-    "pdf",
-    "cricut",
-    "typescript",
-    "threejs"
-  ]
+  "repository": { "type": "git", "url": "git+https://github.com/founden-bot/papercraft-unfolder-ts.git" },
+  "keywords": ["papercraft", "pepakura", "unfold", "stl", "obj", "mesh-unfolding", "low-poly", "svg", "pdf", "cricut", "typescript"]
 }
