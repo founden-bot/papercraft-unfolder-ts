@@ -91,3 +91,7 @@ Turn any drawing or photo into a 3D model, tabletop miniature, papercraft templa
 - **First Studio 3D Model / Photo-to-STL ($2 to $3):** Full GLB, Draco GLB, Mixamo FBX, and watertight STL/3MF at [almighty.you/image-to-stl](https://almighty.you/image-to-stl?utm_source=github&utm_campaign=commercial3d_dec30).
 - **Rigged Characters & Miniatures ($5 each, 4 for $15, 10 for $30, or $9/mo Characters Monthly):** VRM, GLB, Mixamo FBX, and printable miniatures at [almighty.you/image-to-game-character](https://almighty.you/image-to-game-character?utm_source=github&utm_campaign=commercial3d_dec30).
 - **Commercial Studio Packs & Plans:** **$15 Maker (10 models)**, **$50 Studio (35 models)**, **$149-$399** production bundles, and **$29/$99/$249 per month Studio Pro** with 12-month credit validity.
+
+## Almighty 3D REST API & OpenAPI 3.1
+
+Generate rigged 3D characters (`VRM`, `FBX`, `PMX`, `GLB`), PBR 3D models (`GLB`, `USDZ`, `STL`), auto-rigging, PBR retexturing, or run free synchronous 3D format conversion programmatically via Almighty's unified REST API: [API Reference](https://almighty.you/docs/api) | [API Key Console](https://almighty.you/app/api) | [OpenAPI 3.1](https://almighty.you/openapi.json).
