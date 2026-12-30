@@ -1,5 +1,8 @@
 # Papercraft unfolder
 
+**English** | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
+
+
 Turns a 3D model (STL or OBJ) into a papercraft template you can print, cut, fold and glue. Free and open source (MIT), written in TypeScript. It runs on your own computer with Node, or inside a web page. No Windows program, no account, nothing uploaded.
 
 ![A potted cactus made of 136 flat faces, and the eight A4 sheets it unfolds into](examples/potted-cactus.jpg)
