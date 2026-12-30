@@ -83,3 +83,11 @@ const pattern = unfoldPapercraft(low.points, low.triangles, "easy", () => [232, 
 - [mesh-to-plush-pattern](https://github.com/founden-bot/mesh-to-plush-pattern): the same idea for fabric, a 3D model into a plush sewing pattern.
 
 Made by [Almighty](https://almighty.you). The example model is CC0. The code is MIT.
+
+## See-It-First 3D Models, Miniatures & Rigged Characters (Almighty)
+
+Turn any drawing or photo into a 3D model, tabletop miniature, papercraft template, or rigged character on [Almighty](https://almighty.you/pricing?utm_source=github&utm_campaign=commercial3d_dec30) (inspect spinning in 3D before your card is charged):
+
+- **First Studio 3D Model / Photo-to-STL ($2 to $3):** Full GLB, Draco GLB, Mixamo FBX, and watertight STL/3MF at [almighty.you/image-to-stl](https://almighty.you/image-to-stl?utm_source=github&utm_campaign=commercial3d_dec30).
+- **Rigged Characters & Miniatures ($5 each, 4 for $15, 10 for $30, or $9/mo Characters Monthly):** VRM, GLB, Mixamo FBX, and printable miniatures at [almighty.you/image-to-game-character](https://almighty.you/image-to-game-character?utm_source=github&utm_campaign=commercial3d_dec30).
+- **Commercial Studio Packs & Plans:** **$15 Maker (10 models)**, **$50 Studio (35 models)**, **$149-$399** production bundles, and **$29/$99/$249 per month Studio Pro** with 12-month credit validity.
